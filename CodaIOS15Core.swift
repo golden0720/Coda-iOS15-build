@@ -205,6 +205,58 @@ private struct CodaGeometryValueKey<Value: Equatable>: PreferenceKey {
     }
 }
 
+/// Mutable, non-observable memo. It deliberately lives outside SwiftUI state:
+/// remembering "the value we already reported" must never schedule another
+/// view update, otherwise a measurement whose action feeds layout becomes a
+/// self-sustaining loop (the classic AttributeGraph cycle on iOS 15).
+private final class CodaGeometryMemo {
+    var last: Any?
+    var pending: Any?
+    var scheduled = false
+}
+
+private struct CodaGeometryObserver<Value: Equatable>: ViewModifier {
+    let transform: (GeometryProxy) -> Value
+    let action: (Value) -> Void
+
+    @State private var memo = CodaGeometryMemo()
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(
+                        key: CodaGeometryValueKey<Value>.self,
+                        value: transform(proxy)
+                    )
+                }
+            )
+            .onPreferenceChange(CodaGeometryValueKey<Value>.self) { newValue in
+                guard let newValue else { return }
+                if let previous = memo.last as? Value, previous == newValue { return }
+                memo.last = newValue
+                // Deliver on the next runloop turn. `onPreferenceChange` fires
+                // inside a layout pass; letting the action write @State right
+                // there is what makes SwiftUI re-enter the same attribute and
+                // assert ("... updated multiple times per frame"). One frame of
+                // latency is invisible for scroll offsets and sizes.
+                // Values arriving while a delivery is queued are coalesced to
+                // the newest one, so nothing is dropped and layout storms do
+                // not turn into a queue of state writes.
+                memo.pending = newValue
+                guard !memo.scheduled else { return }
+                memo.scheduled = true
+                let box = memo
+                DispatchQueue.main.async {
+                    box.scheduled = false
+                    defer { box.pending = nil }
+                    guard let pending = box.pending as? Value else { return }
+                    action(pending)
+                }
+            }
+    }
+}
+
 public extension View {
     /// Replaces `.onGeometryChange(for: T.self) { proxy in ... } action: { ... }`.
     /// Implemented with a zero-size GeometryReader + preference, which is how
@@ -214,17 +266,7 @@ public extension View {
         of transform: @escaping (GeometryProxy) -> Value,
         action: @escaping (Value) -> Void
     ) -> some View {
-        background(
-            GeometryReader { proxy in
-                Color.clear.preference(
-                    key: CodaGeometryValueKey<Value>.self,
-                    value: transform(proxy)
-                )
-            }
-        )
-        .onPreferenceChange(CodaGeometryValueKey<Value>.self) { newValue in
-            if let newValue { action(newValue) }
-        }
+        modifier(CodaGeometryObserver(transform: transform, action: action))
     }
 }
 
@@ -483,15 +525,26 @@ public struct CodaNavigationLink<Value: Hashable, Label: View>: View {
         if #available(iOS 16.0, *) {
             NavigationLink(value: value) { label }
         } else {
+            // Resolve the environment binding once, while this view is being
+            // updated, and let the closure work on that copy.
+            let binding = path
             Button {
                 CodaCrashReporter.breadcrumb("tap link \(String(describing: value))")
                 // Only Destination values can live in the path; links that
                 // carry another hashable type (settings pages, licences) are
                 // inert on iOS 15 rather than a compile error.
-                guard let destination = value as? Destination,
-                      var current = path?.wrappedValue else { return }
-                current.append(destination)
-                path?.wrappedValue = current
+                guard let destination = value as? Destination else { return }
+                // Push on the next runloop turn rather than inside the tap
+                // handler: the append changes the path binding that the
+                // emulated stack's NavigationLink(isActive:) is reading, and
+                // doing that synchronously makes iOS 15's navigation authority
+                // observe two path updates in one frame (hard assertion).
+                DispatchQueue.main.async {
+                    guard var current = binding?.wrappedValue else { return }
+                    guard current.last != destination else { return }
+                    current.append(destination)
+                    binding?.wrappedValue = current
+                }
             } label: {
                 label
             }
@@ -613,11 +666,24 @@ private struct CodaLegacyLevel: View {
     /// `path.count > index` means this level must push the next one.
     private var isActive: Binding<Bool> {
         Binding(
-            get: { path.count > index },
+            get: { index < path.count },
             set: { newValue in
                 CodaCrashReporter.breadcrumb("level \(index) isActive=\(newValue) count=\(path.count)")
-                guard !newValue, path.count > index else { return }
-                while path.count > index { path.removeLast() }
+                // Only a pop (false) has to be reflected into the path; a push
+                // is always initiated by us.
+                guard !newValue, index < path.count else { return }
+                // UIKit reports the pop while the navigation hierarchy is
+                // being updated. Trimming the path synchronously would make
+                // this level's own NavigationLink observe a second path change
+                // in the same frame — iOS 15 asserts on that and kills the
+                // app. Defer it by one runloop turn instead.
+                let binding = _path
+                DispatchQueue.main.async {
+                    guard binding.wrappedValue.count > index else { return }
+                    var current = binding.wrappedValue
+                    current.removeLast(current.count - index)
+                    binding.wrappedValue = current
+                }
             }
         )
     }
@@ -642,13 +708,15 @@ private struct CodaLegacyLevel: View {
     private var levelContent: some View {
         if index == 0 {
             root
-        } else if index - 1 < path.count {
+        } else if path.indices.contains(index - 1) {
             // Reuses the app's own destination rendering, including the
             // iPad chrome and per-page environment it sets up.
             Color.clear
                 .modifier(DestinationsModifier(fixed: path[index - 1]))
         } else {
-            EmptyView()
+            // The path was trimmed under us; render nothing rather than
+            // indexing out of bounds.
+            Color.clear
         }
     }
 }
