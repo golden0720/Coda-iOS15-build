@@ -20,14 +20,6 @@ on:
         description: 'Run apply_ios15.py before building'
         type: boolean
         default: true
-  push:
-    branches: [main]
-    paths:
-      - 'Sources/**'
-      - 'ios/**'
-      - 'Package.swift'
-      - 'apply_ios15.py'
-      - 'CodaIOS15Compat.swift'
 
 permissions:
   contents: read
@@ -70,8 +62,8 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             IPHONEOS_DEPLOYMENT_TARGET=15.0 \
-            MARKETING_VERSION=0.1.4-ios15 \
-            CURRENT_PROJECT_VERSION=1 \
+            MARKETING_VERSION=0.1.4-ios15.2 \
+            CURRENT_PROJECT_VERSION=2 \
             build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
 
       - name: Package IPA
