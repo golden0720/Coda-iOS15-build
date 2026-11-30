@@ -186,6 +186,48 @@ LITERAL_SWAPS = [
     ("PlaylistActionLayout(spacing: Theme.Spacing.small)",
      "CodaActionRow(spacing: Theme.Spacing.small)"),
 
+    # --- ToolbarContentBuilder.buildIf (iOS 16) --------------------------
+    # A conditional *inside* `.toolbar { }` does not compile on iOS 15. Moving
+    # the condition inside the ToolbarItem works, because the item's content
+    # is a plain ViewBuilder.
+    ("""        .toolbar {
+            if !trackLayout.usesPanel || isSelecting {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(isSelecting ? String(localized: "完成") : String(localized: "选择")) {
+                        selectedIDs = []
+                        isSelecting.toggle()
+                    }
+                    .disabled(isRemoving || (!isSelecting && displayed.isEmpty))
+                    .accessibilityIdentifier("select-downloads")
+                }
+            }
+        }""",
+     """        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                if !trackLayout.usesPanel || isSelecting {
+                    Button(isSelecting ? String(localized: "完成") : String(localized: "选择")) {
+                        selectedIDs = []
+                        isSelecting.toggle()
+                    }
+                    .disabled(isRemoving || (!isSelecting && displayed.isEmpty))
+                    .accessibilityIdentifier("select-downloads")
+                }
+            }
+        }"""),
+
+    # --- UIViewRepresentable.sizeThatFits(_:uiView:context:) (iOS 16) ----
+    # Optional protocol requirement; removing it falls back to the UIKit
+    # intrinsic size, which is what MPVolumeView already reports.
+    ("""        func sizeThatFits(_ proposal: ProposedViewSize, uiView: CompactVolumeView,
+                         context: Context) -> CGSize? {
+            CGSize(width: proposal.width ?? 200, height: proposal.height ?? 44)
+        }
+""", ""),
+
+    # --- navigationDestination(for: SettingsPage.self) -------------------
+    (".navigationDestination(for: SettingsPage.self) { page in",
+     ".codaSettingsPageDestination { page in"),
+
     # --- Regex literals (iOS 16) ----------------------------------------
     # Rewritten to NSRegularExpression helpers that return the same
     # `.output.1 / .output.2 / .range` shape, so the surrounding logic is
