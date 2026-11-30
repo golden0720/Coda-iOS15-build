@@ -38,6 +38,7 @@ XCCONFIG = "Sources/iOS&iPadOS/Config/Shared.xcconfig"
 PROJECT_YML = "ios/project.yml"
 PACKAGE_SWIFT = "Package.swift"
 COMPAT_DEST = "Sources/Coda/CodaIOS15Compat.swift"
+SHIM_FILES = ["CodaIOS15Compat.swift", "CodaIOS15Core.swift"]
 WORKFLOW_DEST = ".github/workflows/ios15-ipa.yml"
 
 CONFIG_EDITS = [
@@ -49,6 +50,7 @@ CONFIG_EDITS = [
 
 # Literal token swaps. Order matters only for readability of the report.
 LITERAL_SWAPS = [
+    # --- SwiftUI modifiers, round 1 -------------------------------------
     (".scrollContentBackground(.hidden)",
      ".codaScrollContentBackgroundHidden()"),
     (".scrollDismissesKeyboard(.interactively)",
@@ -62,10 +64,51 @@ LITERAL_SWAPS = [
     (".toolbarRole(.navigationStack)",
      ".codaToolbarRoleNavigationStack()"),
     ("ShareLink(item: url)", "CodaShareLink(url: url)"),
+
+    # --- Concurrency clocks and Duration (iOS 16+) -----------------------
+    # Task.sleep(for:) / Task.sleep(until:) are static members of Task and
+    # cannot be shadowed, so the call sites move to free functions instead.
+    ("Task.sleep(for:", "codaSleep("),
+    ("ContinuousClock.Instant", "CodaClock.Instant"),
+    ("ContinuousClock", "CodaClock"),
+
+    # --- OSAllocatedUnfairLock (iOS 16+) --------------------------------
+    ("OSAllocatedUnfairLock", "CodaLock"),
+
+    # --- Cosmetic modifiers that have no iOS 15 counterpart --------------
+    # Dropping them leaves an empty line, which Swift tolerates inside a
+    # member-access chain. A bare Form already looks grouped on iOS 15.
+    (".formStyle(.grouped)", ""),
+    (".menuOrder(.fixed)", ""),
+    (".contentTransition(reduceMotion ? .identity : .symbolEffect(.replace, options: .speed(1.6)))", ""),
+    (".contentTransition(reduceMotion ? .identity : .opacity)", ""),
+    (".contentTransition(.opacity)", ""),
+    # Theme.swift calls this without a leading dot (implicit self in a
+    # View extension), so the swap has to match the bare name.
+    ("toolbarBackground(.hidden, for: .navigationBar)",
+     "codaHiddenToolbarBackground()"),
+    (".lineLimit(2, reservesSpace: reservesTitleSpace)", ".lineLimit(2)"),
+
+    # --- Foundation -----------------------------------------------------
+    # Locale.Language is iOS 16; the deprecated accessor still works on 15.
+    ("Locale.current.language.languageCode?.identifier",
+     "Locale.current.languageCode"),
 ]
 
 # Regex swaps for calls with computed arguments.
+# These run BEFORE the literal swaps so they can still see the original
+# ContinuousClock spelling.
 REGEX_SWAPS = [
+    # (ContinuousClock.now - start).milliseconds  ->  Double
+    (re.compile(r"\((?:ContinuousClock|CodaClock)\.now - (\w+)\)\.milliseconds"),
+     r"codaElapsedMillis(since: \1)"),
+    # try await Task.sleep(until: deadline, clock: .continuous)
+    (re.compile(r"Task\.sleep\(until: ([^,]+), clock: \.continuous\)"),
+     r"codaSleep(until: \1)"),
+    # .onGeometryChange(for:of:action:)  (iOS 18)
+    (re.compile(r"\.onGeometryChange\("), ".codaOnGeometryChange("),
+    # LabeledContent -> CodaLabeledContent (skip our own prefixed type)
+    (re.compile(r"(?<!Coda)\bLabeledContent\b"), "CodaLabeledContent"),
     (re.compile(r"\.toolbarColorScheme\((.+?), for: \.navigationBar, \.tabBar\)"),
      r".codaToolbarColorScheme(\1)"),
 ]
@@ -116,22 +159,23 @@ def edit_configs(check):
 
 
 def install_compat(check):
-    print("\n[2/4] Compatibility shim")
-    src = asset("CodaIOS15Compat.swift")
-    dst = os.path.join(ROOT, COMPAT_DEST)
-    if not src:
-        print("  !! CodaIOS15Compat.swift not found next to the script or in cwd")
-        return
-    if os.path.isfile(dst) and read(dst) == read(src):
-        print(f"  ok  already installed   {COMPAT_DEST}")
-        return
-    # Always restore from the pristine bundled copy. If a previous run ever
-    # rewrote this file (it contains intentional calls to the native APIs),
-    # copying over it repairs the infinite recursion.
-    action = "restore" if os.path.isfile(dst) else "copy"
-    print(f"  ->  {action} CodaIOS15Compat.swift => {COMPAT_DEST}")
-    if not check:
-        shutil.copyfile(src, dst)
+    print("\n[2/4] Compatibility shims")
+    for name in SHIM_FILES:
+        src = asset(name)
+        dst = os.path.join(ROOT, "Sources/Coda", name)
+        if not src:
+            print(f"  !! {name} not found next to the script or in cwd")
+            continue
+        if os.path.isfile(dst) and read(dst) == read(src):
+            print(f"  ok  already installed   Sources/Coda/{name}")
+            continue
+        # Always restore from the pristine bundled copy. If a previous run
+        # ever rewrote a shim (it contains intentional calls to the native
+        # APIs), copying over it repairs the infinite recursion.
+        action = "restore" if os.path.isfile(dst) else "copy"
+        print(f"  ->  {action} {name} => Sources/Coda/{name}")
+        if not check:
+            shutil.copyfile(src, dst)
 
 
 def rewrite_sources(check):
@@ -155,15 +199,18 @@ def rewrite_sources(check):
                 s = read(p)
                 orig = s
                 hits = []
+                # Regex rules first: several of them key off the original
+                # ContinuousClock / LabeledContent spelling, which the
+                # literal table rewrites later in the same pass.
+                for rx, repl in REGEX_SWAPS:
+                    s, n = rx.subn(repl, s)
+                    if n:
+                        hits.append((rx.pattern, n))
                 for old, new in LITERAL_SWAPS:
                     n = s.count(old)
                     if n:
                         hits.append((old, n))
                         s = s.replace(old, new)
-                for rx, repl in REGEX_SWAPS:
-                    s, n = rx.subn(repl, s)
-                    if n:
-                        hits.append((rx.pattern, n))
                 if s != orig:
                     total += sum(n for _, n in hits)
                     for what, n in hits:
