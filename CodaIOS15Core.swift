@@ -427,7 +427,7 @@ public struct CodaAppNavigationStack<Root: View>: View {
     @Binding private var path: [Destination]
     private let root: Root
 
-    public init(path: Binding<[Destination]>, @ViewBuilder root: () -> Root) {
+    init(path: Binding<[Destination]>, @ViewBuilder root: () -> Root) {
         self._path = path
         self.root = root()
     }
@@ -468,12 +468,12 @@ public struct CodaPlainNavigationStack<Content: View>: View {
 }
 
 /// Replaces `NavigationLink(value: <Destination>) { label }`.
-public struct CodaNavigationLink<Label: View>: View {
-    private let value: Destination
+public struct CodaNavigationLink<Value: Hashable, Label: View>: View {
+    private let value: Value
     private let label: Label
     @Environment(\.codaNavPath) private var path
 
-    public init(value: Destination, @ViewBuilder label: () -> Label) {
+    init(value: Value, @ViewBuilder label: () -> Label) {
         self.value = value
         self.label = label()
     }
@@ -484,8 +484,12 @@ public struct CodaNavigationLink<Label: View>: View {
             NavigationLink(value: value) { label }
         } else {
             Button {
-                guard var current = path?.wrappedValue else { return }
-                current.append(value)
+                // Only Destination values can live in the path; links that
+                // carry another hashable type (settings pages, licences) are
+                // inert on iOS 15 rather than a compile error.
+                guard let destination = value as? Destination,
+                      var current = path?.wrappedValue else { return }
+                current.append(destination)
                 path?.wrappedValue = current
             } label: {
                 label
@@ -530,6 +534,27 @@ public struct CodaNavigationSplitView<Sidebar: View, Detail: View>: View {
         } detail: {
             detail
         }
+        #endif
+    }
+}
+
+extension View {
+    /// Replaces `.navigationDestination(for: SettingsPage.self)`. There is no
+    /// type-based destination routing on iOS 15, so settings sub-pages simply
+    /// do not push there; every other page keeps working.
+    func codaSettingsPageDestination<Content: View>(
+        @ViewBuilder destination: @escaping (SettingsPage) -> Content
+    ) -> some View {
+        #if os(iOS)
+        if #available(iOS 16.0, *) {
+            return AnyView(self.navigationDestination(for: SettingsPage.self,
+                                                      destination: destination))
+        } else {
+            return AnyView(self)
+        }
+        #else
+        return AnyView(self.navigationDestination(for: SettingsPage.self,
+                                                  destination: destination))
         #endif
     }
 }
