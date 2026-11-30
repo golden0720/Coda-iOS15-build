@@ -394,3 +394,253 @@ public func codaAllMatches3(_ string: String, _ pattern: String)
             range: range)
     }
 }
+
+// MARK: - Navigation (NavigationStack / NavigationSplitView are iOS 16+)
+//
+// The stack is emulated with NavigationView plus a chain of hidden
+// `NavigationLink(isActive:)` links, one per path element: pushing appends to
+// the path, which activates the next level. This is the standard pre-iOS-16
+// way to drive a navigation stack from state, and it keeps the existing
+// `[Destination]` path model intact.
+//
+// Behaviour on iOS 15 differs from iOS 16 in two visible ways:
+//   * the large-title / toolbar collapsing animation is the old NavigationView
+//     one, not the new stack transition;
+//   * `Destination` values pushed via NavigationLink work, but anything that
+//     relied on `navigationDestination(for:)` inside a nested stack (the
+//     settings sub-pages) is inert.
+
+private struct CodaNavPathKey: EnvironmentKey {
+    static let defaultValue: Binding<[Destination]>? = nil
+}
+
+extension EnvironmentValues {
+    /// Set by `CodaAppNavigationStack` so `CodaNavigationLink` can push.
+    var codaNavPath: Binding<[Destination]>? {
+        get { self[CodaNavPathKey.self] }
+        set { self[CodaNavPathKey.self] = newValue }
+    }
+}
+
+/// Replaces `NavigationStack(path: <[Destination]>) { ... }`.
+public struct CodaAppNavigationStack<Root: View>: View {
+    @Binding private var path: [Destination]
+    private let root: Root
+
+    public init(path: Binding<[Destination]>, @ViewBuilder root: () -> Root) {
+        self._path = path
+        self.root = root()
+    }
+
+    public var body: some View {
+        #if os(iOS)
+        if #available(iOS 16.0, *) {
+            NavigationStack(path: $path) { root }
+        } else {
+            CodaLegacyNavigationStack(path: $path, root: AnyView(root))
+        }
+        #else
+        NavigationStack(path: $path) { root }
+        #endif
+    }
+}
+
+/// Replaces a plain `NavigationStack { ... }` (no path).
+public struct CodaPlainNavigationStack<Content: View>: View {
+    private let content: Content
+
+    public init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    public var body: some View {
+        #if os(iOS)
+        NavigationView {
+            content
+        }
+        .navigationViewStyle(.stack)
+        #else
+        NavigationStack {
+            content
+        }
+        #endif
+    }
+}
+
+/// Replaces `NavigationLink(value: <Destination>) { label }`.
+public struct CodaNavigationLink<Label: View>: View {
+    private let value: Destination
+    private let label: Label
+    @Environment(\.codaNavPath) private var path
+
+    public init(value: Destination, @ViewBuilder label: () -> Label) {
+        self.value = value
+        self.label = label()
+    }
+
+    public var body: some View {
+        #if os(iOS)
+        if #available(iOS 16.0, *) {
+            NavigationLink(value: value) { label }
+        } else {
+            Button {
+                guard var current = path?.wrappedValue else { return }
+                current.append(value)
+                path?.wrappedValue = current
+            } label: {
+                label
+            }
+            .buttonStyle(.plain)
+        }
+        #else
+        NavigationLink(value: value) { label }
+        #endif
+    }
+}
+
+/// Replaces `NavigationSplitView(columnVisibility: .constant(.all)) { sidebar } detail: { detail }`.
+public struct CodaNavigationSplitView<Sidebar: View, Detail: View>: View {
+    private let sidebar: Sidebar
+    private let detail: Detail
+
+    public init(@ViewBuilder sidebar: () -> Sidebar,
+                @ViewBuilder detail: () -> Detail) {
+        self.sidebar = sidebar()
+        self.detail = detail()
+    }
+
+    public var body: some View {
+        #if os(iOS)
+        if #available(iOS 16.0, *) {
+            NavigationSplitView(columnVisibility: .constant(.all)) {
+                sidebar
+            } detail: {
+                detail
+            }
+        } else {
+            NavigationView {
+                sidebar
+                detail
+            }
+            .navigationViewStyle(.columns)
+        }
+        #else
+        NavigationSplitView {
+            sidebar
+        } detail: {
+            detail
+        }
+        #endif
+    }
+}
+
+/// Sizing fallback for `RubyTextLayout`: the iOS 16 version sized a Canvas
+/// through the Layout protocol. Here the Canvas fills the proposed width and
+/// the height is measured from the typeset string, then applied as a frame.
+public struct CodaRubyTextFitted<Content: View>: View {
+    private let attributed: NSAttributedString
+    private let content: Content
+    @State private var measuredHeight: CGFloat = 0
+
+    public init(attributed: NSAttributedString, @ViewBuilder content: () -> Content) {
+        self.attributed = attributed
+        self.content = content()
+    }
+
+    public var body: some View {
+        content
+            .frame(height: measuredHeight > 0 ? measuredHeight : nil)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { update(width: proxy.size.width) }
+                        .onChange(of: proxy.size.width) { newWidth in
+                            update(width: newWidth)
+                        }
+                }
+            )
+    }
+
+    private func update(width: CGFloat) {
+        guard width > 0 else { return }
+        let fitted = RubyAttributedString.fittedSize(attributed, width: width)
+        let newHeight = ceil(fitted.height)
+        if abs(newHeight - measuredHeight) > 0.5 {
+            measuredHeight = newHeight
+        }
+    }
+}
+
+/// Row fallback for `PlaylistActionLayout`, which spread children across the
+/// bar with flexible widths. A plain HStack keeps the same order and spacing.
+public struct CodaActionRow<Content: View>: View {
+    private let spacing: CGFloat
+    private let content: Content
+
+    public init(spacing: CGFloat, @ViewBuilder content: () -> Content) {
+        self.spacing = spacing
+        self.content = content()
+    }
+
+    public var body: some View {
+        HStack(spacing: spacing) { content }
+    }
+}
+
+#if os(iOS)
+private struct CodaLegacyNavigationStack: View {
+    @Binding var path: [Destination]
+    let root: AnyView
+
+    var body: some View {
+        NavigationView {
+            CodaLegacyLevel(path: $path, index: 0, root: root)
+        }
+        .navigationViewStyle(.stack)
+    }
+}
+
+private struct CodaLegacyLevel: View {
+    @Binding var path: [Destination]
+    let index: Int
+    let root: AnyView
+
+    /// `path.count > index` means this level must push the next one.
+    private var isActive: Binding<Bool> {
+        Binding(
+            get: { path.count > index },
+            set: { newValue in
+                guard !newValue, path.count > index else { return }
+                while path.count > index { path.removeLast() }
+            }
+        )
+    }
+
+    var body: some View {
+        levelContent
+            .environment(\.codaNavPath, $path)
+            .background(
+                NavigationLink(isActive: isActive) {
+                    AnyView(CodaLegacyLevel(path: $path, index: index + 1, root: root))
+                } label: {
+                    EmptyView()
+                }
+                .hidden()
+            )
+    }
+
+    @ViewBuilder
+    private var levelContent: some View {
+        if index == 0 {
+            root
+        } else if index - 1 < path.count {
+            // Reuses the app's own destination rendering, including the
+            // iPad chrome and per-page environment it sets up.
+            Color.clear
+                .modifier(DestinationsModifier(fixed: path[index - 1]))
+        } else {
+            EmptyView()
+        }
+    }
+}
+#endif
