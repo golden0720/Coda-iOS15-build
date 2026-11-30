@@ -38,7 +38,7 @@ XCCONFIG = "Sources/iOS&iPadOS/Config/Shared.xcconfig"
 PROJECT_YML = "ios/project.yml"
 PACKAGE_SWIFT = "Package.swift"
 COMPAT_DEST = "Sources/Coda/CodaIOS15Compat.swift"
-SHIM_FILES = ["CodaIOS15Compat.swift", "CodaIOS15Core.swift"]
+SHIM_FILES = ["CodaIOS15Compat.swift", "CodaIOS15Core.swift", "CodaCrashReporter.swift"]
 WORKFLOW_DEST = ".github/workflows/ios15-ipa.yml"
 
 CONFIG_EDITS = [
@@ -50,6 +50,45 @@ CONFIG_EDITS = [
 
 # Literal token swaps. Order matters only for readability of the report.
 LITERAL_SWAPS = [
+    # --- Diagnostics -----------------------------------------------------
+    # Install the breadcrumb/crash recorder before anything else runs. The
+    # resulting Documents/coda-log.txt and coda-crash.txt are reachable from
+    # the Files app because the build also sets UIFileSharingEnabled.
+    ("""@main
+struct CodaIOSApp: App {
+    @UIApplicationDelegateAdaptor(DownloadAppDelegate.self) private var downloadDelegate
+""",
+     """@main
+struct CodaIOSApp: App {
+    @UIApplicationDelegateAdaptor(DownloadAppDelegate.self) private var downloadDelegate
+
+    init() {
+        CodaCrashReporter.install()
+    }
+
+"""),
+
+    # --- Diagnostics: daily recommendations page -------------------------
+    # Splits "crash while pushing", "crash while rendering" and "crash while
+    # loading" apart; the trail lands in Documents/coda-log.txt.
+    ("""        .modifier(DetailArtworkBackground(artworkURL: tracks.first?.album.picUrl))""",
+     """        .modifier(DetailArtworkBackground(artworkURL: tracks.first?.album.picUrl))
+        .onAppear {
+            CodaCrashReporter.breadcrumb("daily appeared tracks=\\(tracks.count) loading=\\(isLoading)")
+        }"""),
+    ("""    private func load(force: Bool = true, afresh: Bool = false) async {
+        let binding = MusicProviderContext.shared.authenticationKey""",
+     """    private func load(force: Bool = true, afresh: Bool = false) async {
+        CodaCrashReporter.breadcrumb("daily load start force=\\(force)")
+        let binding = MusicProviderContext.shared.authenticationKey"""),
+    ("""            return try await NeteaseAPI.dailyRecommendSongs(afresh: afresh)
+        }
+        if afresh, !Task.isCancelled, resource.error == nil,""",
+     """            return try await NeteaseAPI.dailyRecommendSongs(afresh: afresh)
+        }
+        CodaCrashReporter.breadcrumb("daily load done count=\\(resource.value.count) error=\\(resource.error ?? "-")")
+        if afresh, !Task.isCancelled, resource.error == nil,"""),
+
     # --- SwiftUI modifiers, round 1 -------------------------------------
     (".scrollContentBackground(.hidden)",
      ".codaScrollContentBackgroundHidden()"),
@@ -152,7 +191,20 @@ LITERAL_SWAPS = [
      """    @ViewBuilder
     func body(content: Content) -> some View {
         if let fixed {
+            let _ = CodaCrashReporter.breadcrumb("render \\(String(describing: fixed))")
+            // Must mirror the navigationDestination registration below: the
+            // emulated stack renders destinations through this branch, so
+            // anything omitted here is missing at runtime for every pushed
+            // page (identity, scroll-page registration, player clearance,
+            // navigation bar background).
             sizedDestinationView(for: fixed)
+                .id(fixed)
+                #if os(iOS)
+                .environment(\\.sceneScrollPage, .init(section: scrollPage?.section ?? .home,
+                                                    path: [fixed]))
+                #endif
+                .playerContentInset()
+                .appNavigationBarBackground()
         } else if #available(iOS 16.0, macOS 13.0, *) {
             content.navigationDestination(for: Destination.self) { destination in"""),
     ("""                .playerContentInset()
