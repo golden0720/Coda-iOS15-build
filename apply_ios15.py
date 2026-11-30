@@ -111,6 +111,81 @@ LITERAL_SWAPS = [
     ("(Duration)", "(CodaDuration)"),
     ("[Duration]", "[CodaDuration]"),
 
+    # --- Navigation -----------------------------------------------------
+    # CodaAppNavigationStack emulates the iOS 16 stack with NavigationView +
+    # a chain of hidden NavigationLink(isActive:) links driven by the path.
+    (".navigationSplitViewStyle(.balanced)", ""),
+    (".navigationSplitViewColumnWidth(min: 300, ideal: 332, max: 360)",
+     ".frame(minWidth: 300, idealWidth: 332, maxWidth: 360)"),
+    ("NavigationSplitView(columnVisibility: .constant(.all)) {",
+     "CodaNavigationSplitView {"),
+
+    # UIBarButtonItem.isHidden is iOS 16; leaving the button visible is the
+    # pre-16 behaviour on iPad and harmless.
+    ("        split.displayModeButtonItem.isHidden = true\n", ""),
+
+    # ToolbarContentBuilder.buildIf is iOS 16: a conditional inside
+    # `.toolbar { }` does not compile on 15. The refresh button is always
+    # shown instead (it is useful on every album page anyway).
+    ("""        .toolbar {
+            if errorMessage != nil, downloads.network.connected, album != nil || savedCollectionID != nil {
+                ToolbarItem(placement: .primaryAction) {
+                    Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
+                        .accessibilityLabel("重试")
+                        .help("重试")
+                }
+            }
+        }""",
+     """        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
+                    .accessibilityLabel("重试")
+                    .help("重试")
+            }
+        }"""),
+
+    # DestinationsModifier gains a `fixed` mode so the emulated stack can
+    # render one destination with the app's own chrome, and stops registering
+    # navigationDestination on iOS 15 (where the type does not exist).
+    ("""    func body(content: Content) -> some View {
+        content.navigationDestination(for: Destination.self) { destination in""",
+     """    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let fixed {
+            sizedDestinationView(for: fixed)
+        } else if #available(iOS 16.0, macOS 13.0, *) {
+            content.navigationDestination(for: Destination.self) { destination in"""),
+    ("""                .playerContentInset()
+                .appNavigationBarBackground()
+        }
+    }
+
+    @ViewBuilder
+    private func sizedDestinationView""",
+     """                .playerContentInset()
+                .appNavigationBarBackground()
+            }
+        } else {
+            content
+        }
+    }
+
+    @ViewBuilder
+    private func sizedDestinationView"""),
+    ("""struct DestinationsModifier: ViewModifier {
+    @Environment(\\.compactWindowLayout) private var compactWindowLayout""",
+     """struct DestinationsModifier: ViewModifier {
+    /// When set, render exactly this destination instead of registering a
+    /// navigationDestination handler (used by the iOS 15 stack emulation).
+    var fixed: Destination? = nil
+    @Environment(\\.compactWindowLayout) private var compactWindowLayout"""),
+
+    # --- Custom Layout conformances (iOS 16) -----------------------------
+    ("RubyTextLayout(attributed: attributed) {",
+     "CodaRubyTextFitted(attributed: attributed) {"),
+    ("PlaylistActionLayout(spacing: Theme.Spacing.small)",
+     "CodaActionRow(spacing: Theme.Spacing.small)"),
+
     # --- Regex literals (iOS 16) ----------------------------------------
     # Rewritten to NSRegularExpression helpers that return the same
     # `.output.1 / .output.2 / .range` shape, so the surrounding logic is
@@ -150,6 +225,23 @@ REGEX_SWAPS = [
     (re.compile(r"(?<!Coda)\bLabeledContent\b"), "CodaLabeledContent"),
     (re.compile(r"\.toolbarColorScheme\((.+?), for: \.navigationBar, \.tabBar\)"),
      r".codaToolbarColorScheme(\1)"),
+    # Navigation types. The lookbehind keeps these idempotent: once rewritten
+    # the name is preceded by a letter (CodaAppNavigationStack, ...).
+    (re.compile(r"(?<![A-Za-z])NavigationStack\(path:"),
+     "CodaAppNavigationStack(path:"),
+    (re.compile(r"(?<![A-Za-z])NavigationStack \{"),
+     "CodaPlainNavigationStack {"),
+    (re.compile(r"(?<![A-Za-z])NavigationLink\(value:"),
+     "CodaNavigationLink(value:"),
+]
+
+# Declarations removed entirely: the two custom `Layout` conformances and the
+# LayoutValueKey they use only exist on iOS 16, and their call sites now use
+# the Coda* fallbacks.
+STRIP_DECLS = [
+    "private struct RubyTextLayout: Layout",
+    "struct PlaylistActionLayout: Layout",
+    "struct PlaylistSearchActionKey: LayoutValueKey",
 ]
 
 # Files left untouched by the rewrites. Lock.swift is already gated behind
@@ -224,6 +316,31 @@ def install_compat(check):
             shutil.copyfile(src, dst)
 
 
+def strip_decl(src, header):
+    """Remove a declaration (and its body) found by its header text."""
+    i = src.find(header)
+    if i < 0:
+        return src, 0
+    j = src.find("{", i)
+    if j < 0:
+        return src, 0
+    depth = 0
+    k = j
+    while k < len(src):
+        c = src[k]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                break
+        k += 1
+    end = k + 1
+    while end < len(src) and src[end] in "\r\n":
+        end += 1
+    return src[:i] + src[end:], 1
+
+
 def rewrite_sources(check):
     print("\n[3/4] SwiftUI call-site rewrites")
     total = 0
@@ -259,6 +376,10 @@ def rewrite_sources(check):
                     if n:
                         hits.append((old, n))
                         s = s.replace(old, new)
+                for header in STRIP_DECLS:
+                    s, n = strip_decl(s, header)
+                    if n:
+                        hits.append(("remove " + header, n))
                 if s != orig:
                     total += sum(n for _, n in hits)
                     for what, n in hits:
