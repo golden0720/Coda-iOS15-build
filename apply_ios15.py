@@ -191,14 +191,17 @@ struct CodaIOSApp: App {
      """    @ViewBuilder
     func body(content: Content) -> some View {
         if let fixed {
-            let _ = CodaCrashReporter.breadcrumb("render \\(String(describing: fixed))")
             // Must mirror the navigationDestination registration below: the
             // emulated stack renders destinations through this branch, so
             // anything omitted here is missing at runtime for every pushed
             // page (identity, scroll-page registration, player clearance,
             // navigation bar background).
+            // The breadcrumb sits in .onAppear, not in the body: this body is
+            // re-evaluated on every scroll tick and would otherwise flush the
+            // in-memory crash trail before the interesting lines appear.
             sizedDestinationView(for: fixed)
                 .id(fixed)
+                .onAppear { CodaCrashReporter.breadcrumb("render \\(String(describing: fixed))") }
                 #if os(iOS)
                 .environment(\\.sceneScrollPage, .init(section: scrollPage?.section ?? .home,
                                                     path: [fixed]))
