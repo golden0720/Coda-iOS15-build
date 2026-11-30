@@ -80,6 +80,11 @@ private func codaWriteText(_ fd: Int32, _ text: StaticString) {
 
 /// Installed through `signal()`. Must stay C-callable and allocation free.
 private func codaSignalHandler(_ sig: Int32) {
+    // 0. Detach immediately: if the code below faults (it runs on a stack that
+    //    just overflowed or on corrupted state), the default action must fire
+    //    instead of re-entering this handler forever.
+    signal(sig, SIG_DFL)
+
     // 1. Everything the app logged before the fault.
     let trailFD = codaOpen(codaTrailPath, truncate: false)
     codaWriteText(trailFD, "\n===== signal ")
@@ -111,6 +116,19 @@ private func codaSignalHandler(_ sig: Int32) {
             backtrace(buffer.baseAddress, Int32(buffer.count))
         }
         let crashFD = codaOpen(codaCrashPath, truncate: true)
+        if crashFD >= 0 {
+            // The frames alone cannot tell "died while pushing" from "died
+            // while rendering", so the trail travels with the trace.
+            codaWriteText(crashFD, "--- breadcrumbs ---\n")
+            if codaBreadcrumbLength > 0 {
+                codaWriteBuffer(crashFD)
+                if codaBreadcrumbBuffer[codaBreadcrumbLength - 1] != 10 {
+                    codaWriteText(crashFD, "\n")
+                }
+            }
+            codaBreadcrumbLength = 0
+            codaWriteText(crashFD, "--- backtrace ---\n")
+        }
         if crashFD >= 0, depth > 0 {
             var info = Dl_info()
             for index in 0..<Int(depth) {
