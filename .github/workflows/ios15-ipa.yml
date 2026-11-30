@@ -1,0 +1,110 @@
+name: Build iOS 15 IPA
+
+# Self-contained unsigned IPA build for Coda on iOS 15.
+#
+# Setup (one time):
+#   1. Fork https://github.com/Wow-CaiCai/Coda
+#   2. Copy apply_ios15.py, CodaIOS15Compat.swift and this file into the fork:
+#        apply_ios15.py            -> repository root
+#        CodaIOS15Compat.swift     -> repository root (the script copies it into Sources/Coda/)
+#        ios15-ipa.yml             -> .github/workflows/ios15-ipa.yml
+#   3. Commit + push, then run this workflow from the Actions tab.
+#
+# Note: macOS runners consume 10x GitHub Actions minutes. A free account
+# (2000 min/month) still has room for a few builds.
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply_patch:
+        description: 'Run apply_ios15.py before building'
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths:
+      - 'Sources/**'
+      - 'ios/**'
+      - 'Package.swift'
+      - 'apply_ios15.py'
+      - 'CodaIOS15Compat.swift'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          swift --version
+
+      - name: Apply iOS 15 patch
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.apply_patch }}
+        run: |
+          python3 apply_ios15.py
+          echo "--- verify deployment target ---"
+          grep -n "DEPLOYMENT_TARGET" "Sources/iOS&iPadOS/Config/Shared.xcconfig"
+          grep -n 'iOS:' ios/project.yml
+          grep -n '\.iOS(' Package.swift
+          test -f Sources/Coda/CodaIOS15Compat.swift && echo "shim installed"
+
+      - name: Build unsigned iOS app
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -workspace ios/CodaIOS.xcworkspace \
+            -scheme CodaIOS \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            IPHONEOS_DEPLOYMENT_TARGET=15.0 \
+            MARKETING_VERSION=0.1.4-ios15 \
+            CURRENT_PROJECT_VERSION=1 \
+            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+
+      - name: Package IPA
+        run: |
+          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
+          test -d "$APP" || { echo "CodaIOS.app not found"; exit 1; }
+          echo "--- MinimumOSVersion in built app ---"
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist" || true
+          echo "--- embedded provisioning / signature (should be empty) ---"
+          ls -la "$APP" | grep -i -E 'provision|CodeSignature' || true
+          mkdir -p "$RUNNER_TEMP/payload/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/Coda-iOS15.ipa" Payload)
+          # TrollStore also accepts .tipa (same bytes, clearer intent in the
+          # share sheet). Keep both; the IPA is the canonical artifact.
+          cp "$GITHUB_WORKSPACE/Coda-iOS15.ipa" "$GITHUB_WORKSPACE/Coda-iOS15.tipa"
+          ls -lh "$GITHUB_WORKSPACE/Coda-iOS15.ipa" "$GITHUB_WORKSPACE/Coda-iOS15.tipa"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Coda-iOS15-IPA
+          path: |
+            Coda-iOS15.ipa
+            Coda-iOS15.tipa
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: ${{ runner.temp }}/xcodebuild.log
+          retention-days: 14
+          if-no-files-found: ignore
