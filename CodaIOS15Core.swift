@@ -538,27 +538,6 @@ public struct CodaNavigationSplitView<Sidebar: View, Detail: View>: View {
     }
 }
 
-extension View {
-    /// Replaces `.navigationDestination(for: SettingsPage.self)`. There is no
-    /// type-based destination routing on iOS 15, so settings sub-pages simply
-    /// do not push there; every other page keeps working.
-    func codaSettingsPageDestination<Content: View>(
-        @ViewBuilder destination: @escaping (SettingsPage) -> Content
-    ) -> some View {
-        #if os(iOS)
-        if #available(iOS 16.0, *) {
-            return AnyView(self.navigationDestination(for: SettingsPage.self,
-                                                      destination: destination))
-        } else {
-            return AnyView(self)
-        }
-        #else
-        return AnyView(self.navigationDestination(for: SettingsPage.self,
-                                                  destination: destination))
-        #endif
-    }
-}
-
 /// Sizing fallback for `RubyTextLayout`: the iOS 16 version sized a Canvas
 /// through the Layout protocol. Here the Canvas fills the proposed width and
 /// the height is measured from the typeset string, then applied as a frame.
