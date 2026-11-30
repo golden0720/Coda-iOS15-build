@@ -484,6 +484,7 @@ public struct CodaNavigationLink<Value: Hashable, Label: View>: View {
             NavigationLink(value: value) { label }
         } else {
             Button {
+                CodaCrashReporter.breadcrumb("tap link \(String(describing: value))")
                 // Only Destination values can live in the path; links that
                 // carry another hashable type (settings pages, licences) are
                 // inert on iOS 15 rather than a compile error.
@@ -614,6 +615,7 @@ private struct CodaLegacyLevel: View {
         Binding(
             get: { path.count > index },
             set: { newValue in
+                CodaCrashReporter.breadcrumb("level \(index) isActive=\(newValue) count=\(path.count)")
                 guard !newValue, path.count > index else { return }
                 while path.count > index { path.removeLast() }
             }
@@ -623,6 +625,9 @@ private struct CodaLegacyLevel: View {
     var body: some View {
         levelContent
             .environment(\.codaNavPath, $path)
+            .onAppear {
+                CodaCrashReporter.breadcrumb("level \(index) appeared count=\(path.count)")
+            }
             .background(
                 NavigationLink(isActive: isActive) {
                     AnyView(CodaLegacyLevel(path: $path, index: index + 1, root: root))
