@@ -108,6 +108,11 @@ public struct CodaClock: Sendable {
         public func duration(to other: Instant) -> CodaDuration {
             CodaDuration(rawSeconds: other.uptime - uptime)
         }
+
+        /// Matches `Duration`/`Instant.advanced(by:)` from the iOS 16 Clock API.
+        public func advanced(by duration: CodaDuration) -> Instant {
+            Instant(uptime: uptime + duration.rawSeconds)
+        }
     }
 
     public var now: Instant { Instant.now }
@@ -254,5 +259,138 @@ public extension View {
     /// line limiting is visually identical unless the text is one line.
     func codaLineLimit(_ limit: Int) -> some View {
         lineLimit(limit)
+    }
+
+    /// Replaces `.toolbar(.hidden/.visible, for: .navigationBar)`.
+    func codaToolbarVisibility(_ visible: Bool) -> some View {
+        #if os(iOS)
+        if #available(iOS 16.0, *) {
+            return AnyView(self.toolbar(visible ? .visible : .hidden, for: .navigationBar))
+        } else {
+            return AnyView(self)
+        }
+        #else
+        return AnyView(self)
+        #endif
+    }
+}
+
+// MARK: - ViewThatFits  (iOS 16+)
+
+/// Stand-in for `ViewThatFits(in: .horizontal) { wide; compact }`.
+///
+/// The real type measures each child and picks the first one that fits. On
+/// iOS 15 there is no way to measure a child without the `Layout` protocol,
+/// so this picks by size class instead: the compact alternative is used when
+/// the horizontal size class is compact, which is exactly where the wide
+/// layout would have overflowed on iPhone.
+public struct CodaViewThatFits<Wide: View, Compact: View>: View {
+    private let horizontal: Bool
+    private let wide: Wide
+    private let compact: Compact
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    public init(horizontal: Bool,
+                @ViewBuilder content: () -> TupleView<(Wide, Compact)>) {
+        self.horizontal = horizontal
+        let pair = content().value
+        self.wide = pair.0
+        self.compact = pair.1
+    }
+
+    public var body: some View {
+        if horizontal && sizeClass == .compact {
+            compact
+        } else {
+            wide
+        }
+    }
+}
+
+// MARK: - Regex  (regex literals and `Regex` are iOS 16+)
+
+/// Result shape mirroring `Regex.Match`: `.output` is a tuple whose element 0
+/// is the whole match and elements 1... are the capture groups, and `.range`
+/// is the whole-match range.
+public struct CodaRegexMatch<Output> {
+    public let output: Output
+    public let range: Range<String.Index>
+}
+
+private func codaRegEx(_ pattern: String) -> NSRegularExpression? {
+    try? NSRegularExpression(pattern: pattern)
+}
+
+private func codaFirstResult(_ string: String, _ pattern: String) -> NSTextCheckingResult? {
+    guard let re = codaRegEx(pattern) else { return nil }
+    return re.firstMatch(in: string,
+                         range: NSRange(string.startIndex..<string.endIndex, in: string))
+}
+
+private func codaAllResults(_ string: String, _ pattern: String) -> [NSTextCheckingResult] {
+    guard let re = codaRegEx(pattern) else { return [] }
+    return re.matches(in: string,
+                      range: NSRange(string.startIndex..<string.endIndex, in: string))
+}
+
+private func codaGroup(_ string: String, _ result: NSTextCheckingResult, _ index: Int) -> Substring {
+    guard index < result.numberOfRanges,
+          let range = Range(result.range(at: index), in: string) else {
+        return Substring()
+    }
+    return string[range]
+}
+
+/// `text.firstMatch(of: pattern) != nil` — no capture groups.
+public func codaFirstMatch0(_ string: String, _ pattern: String) -> CodaRegexMatch<()>? {
+    guard let result = codaFirstResult(string, pattern),
+          let range = Range(result.range, in: string) else { return nil }
+    return CodaRegexMatch(output: (), range: range)
+}
+
+public func codaFirstMatch1(_ string: String, _ pattern: String)
+    -> CodaRegexMatch<(Substring, Substring)>? {
+    guard let result = codaFirstResult(string, pattern), result.numberOfRanges >= 2,
+          let range = Range(result.range, in: string) else { return nil }
+    return CodaRegexMatch(
+        output: (codaGroup(string, result, 0), codaGroup(string, result, 1)),
+        range: range)
+}
+
+public func codaFirstMatch2(_ string: String, _ pattern: String)
+    -> CodaRegexMatch<(Substring, Substring, Substring)>? {
+    guard let result = codaFirstResult(string, pattern), result.numberOfRanges >= 3,
+          let range = Range(result.range, in: string) else { return nil }
+    return CodaRegexMatch(
+        output: (codaGroup(string, result, 0),
+                 codaGroup(string, result, 1),
+                 codaGroup(string, result, 2)),
+        range: range)
+}
+
+public func codaFirstMatch3(_ string: String, _ pattern: String)
+    -> CodaRegexMatch<(Substring, Substring, Substring, Substring)>? {
+    guard let result = codaFirstResult(string, pattern), result.numberOfRanges >= 4,
+          let range = Range(result.range, in: string) else { return nil }
+    return CodaRegexMatch(
+        output: (codaGroup(string, result, 0),
+                 codaGroup(string, result, 1),
+                 codaGroup(string, result, 2),
+                 codaGroup(string, result, 3)),
+        range: range)
+}
+
+public func codaAllMatches3(_ string: String, _ pattern: String)
+    -> [CodaRegexMatch<(Substring, Substring, Substring, Substring)>] {
+    codaAllResults(string, pattern).compactMap { result in
+        guard result.numberOfRanges >= 4, let range = Range(result.range, in: string) else {
+            return nil
+        }
+        return CodaRegexMatch(
+            output: (codaGroup(string, result, 0),
+                     codaGroup(string, result, 1),
+                     codaGroup(string, result, 2),
+                     codaGroup(string, result, 3)),
+            range: range)
     }
 }
