@@ -225,8 +225,24 @@ LITERAL_SWAPS = [
 """, ""),
 
     # --- navigationDestination(for: SettingsPage.self) -------------------
-    (".navigationDestination(for: SettingsPage.self) { page in",
-     ".codaSettingsPageDestination { page in"),
+    # SettingsPage is a private nested enum, so no shim can name it. Dropping
+    # the registration leaves the settings sub-pages inert on iOS 15 instead
+    # of failing the build.
+    ("""        .navigationDestination(for: SettingsPage.self) { page in
+            switch page {
+            case .licenses:
+                OpenSourceLicensesView()
+            }
+        }
+""", ""),
+
+    # --- UIViewRepresentable.sizeThatFits(_:uiView:context:) in lyrics ----
+    ("""    func sizeThatFits(_ proposal: ProposedViewSize, uiView: KaraokeLineView, context: Context) -> CGSize? {
+        KaraokeLineView.fittedSize(line: line, size: size, weight: weight,
+                                   alignment: alignment, rounded: rounded,
+                                   width: proposal.width)
+    }
+""", ""),
 
     # --- Regex literals (iOS 16) ----------------------------------------
     # Rewritten to NSRegularExpression helpers that return the same
