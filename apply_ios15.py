@@ -88,6 +88,45 @@ LITERAL_SWAPS = [
     ("toolbarBackground(.hidden, for: .navigationBar)",
      "codaHiddenToolbarBackground()"),
     (".lineLimit(2, reservesSpace: reservesTitleSpace)", ".lineLimit(2)"),
+    (".lineLimit(1...4)", ".lineLimit(4)"),
+
+    # --- ViewThatFits ---------------------------------------------------
+    ("ViewThatFits(in: .horizontal)", "CodaViewThatFits(horizontal: true)"),
+
+    # --- TextField axis (iOS 16 multi-line text field) -------------------
+    ('TextField("写下你的感受…", text: $model.draft, axis: .vertical)',
+     'TextField("写下你的感受…", text: $model.draft)'),
+
+    # --- .toolbar(_:for:) ------------------------------------------------
+    (".toolbar(phoneLayout.isEnabled ? .visible : .hidden, for: .navigationBar)",
+     ".codaToolbarVisibility(phoneLayout.isEnabled)"),
+
+    # --- Duration type positions (iOS 16) --------------------------------
+    # Deliberately NOT a blanket \bDuration\b swap: the provider APIs use
+    # "Duration" as a JSON dictionary key (raw["Duration"]), and rewriting
+    # those would silently break response parsing. Only type positions and
+    # the one extension declaration are touched.
+    ("extension Duration", "extension CodaDuration"),
+    (": Duration", ": CodaDuration"),
+    ("(Duration)", "(CodaDuration)"),
+    ("[Duration]", "[CodaDuration]"),
+
+    # --- Regex literals (iOS 16) ----------------------------------------
+    # Rewritten to NSRegularExpression helpers that return the same
+    # `.output.1 / .output.2 / .range` shape, so the surrounding logic is
+    # untouched. Patterns are kept byte-for-byte equivalent.
+    (r"line.firstMatch(of: #/^\[(\d+),(\d+)\]/#)",
+     r'codaFirstMatch2(line, "^\\[(\\d+),(\\d+)\\]")'),
+    (r"line.matches(of: #/<(\d+),(\d+),\d+>(.*?)(?=<\d+,\d+,\d+>|$)/#)",
+     r'codaAllMatches3(line, "<(\\d+),(\\d+),\\d+>(.*?)(?=<\\d+,\\d+,\\d+>|$)")'),
+    (r"content.firstMatch(of: #/\[kuwo:([0-7]+)\]/#)",
+     r'codaFirstMatch1(content, "\\[kuwo:([0-7]+)\\]")'),
+    (r"line.firstMatch(of: #/^\[(\d+):(\d+(?:\.\d+)?)\]/#)",
+     r'codaFirstMatch2(line, "^\\[(\\d+):(\\d+(?:\\.\\d+)?)\\]")'),
+    (r"body.matches(of: #/<(-?\d+),(-?\d+)>([^<]*)/#)",
+     r'codaAllMatches3(body, "<(-?\\d+),(-?\\d+)>([^<]*)")'),
+    (r"text.firstMatch(of: #/^http://[\w-]+\.kuwo\.cn//#)",
+     r'codaFirstMatch0(text, "^http://[\\w-]+\\.kuwo\\.cn/")'),
 
     # --- Foundation -----------------------------------------------------
     # Locale.Language is iOS 16; the deprecated accessor still works on 15.
@@ -112,6 +151,13 @@ REGEX_SWAPS = [
     (re.compile(r"\.toolbarColorScheme\((.+?), for: \.navigationBar, \.tabBar\)"),
      r".codaToolbarColorScheme(\1)"),
 ]
+
+# Files left untouched by the rewrites. Lock.swift is already gated behind
+# `@available(iOS 16.0, *)`, so its native OSAllocatedUnfairLock is fine and
+# `CodaLock()` there would not compile (CodaLock needs an initial state).
+SKIP_FILES = {
+    "Sources/Coda/Core/Player/Streaming/Support/Helpers/Lock.swift",
+}
 
 SWIFT_DIRS = ["Sources/Coda", "Sources/iOS&iPadOS"]
 
@@ -196,6 +242,8 @@ def rewrite_sources(check):
                 if fn.startswith("CodaIOS15"):
                     continue
                 p = os.path.join(dp, fn)
+                if rel(p) in SKIP_FILES:
+                    continue
                 s = read(p)
                 orig = s
                 hits = []
