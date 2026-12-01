@@ -78,6 +78,16 @@ private func codaWriteText(_ fd: Int32, _ text: StaticString) {
     _ = write(fd, text.utf8Start, text.utf8CodeUnitCount)
 }
 
+/// Writes pre-rendered ASCII digits straight to a descriptor. It never touches
+/// the breadcrumb ring — build 2 used the ring as scratch space here and wiped
+/// the whole trail before the crash file could be written.
+private func codaWriteDigits(_ fd: Int32, _ digits: [CChar], _ count: Int) {
+    digits.withUnsafeBufferPointer { buffer in
+        guard let base = buffer.baseAddress else { return }
+        _ = write(fd, UnsafeRawPointer(base), count)
+    }
+}
+
 /// Installed through `signal()`. Must stay C-callable and allocation free.
 private func codaSignalHandler(_ sig: Int32) {
     // 0. Detach immediately: if the code below faults (it runs on a stack that
@@ -85,9 +95,7 @@ private func codaSignalHandler(_ sig: Int32) {
     //    instead of re-entering this handler forever.
     signal(sig, SIG_DFL)
 
-    // 1. Everything the app logged before the fault.
-    let trailFD = codaOpen(codaTrailPath, truncate: false)
-    codaWriteText(trailFD, "\n===== signal ")
+    // Render the signal number into a *local* array and reverse it in place.
     var digits = [CChar](repeating: 0, count: 8)
     var value = Int32(abs(sig))
     var count = 0
@@ -96,17 +104,22 @@ private func codaSignalHandler(_ sig: Int32) {
         count += 1
         value /= 10
     } while value > 0
-    for offset in stride(from: count - 1, through: 0, by: -1) {
-        codaBreadcrumbBuffer[0] = digits[offset]
-        codaBreadcrumbLength = 1
-        codaWriteBuffer(trailFD)
+    for i in 0..<(count / 2) {
+        let swap = digits[i]
+        digits[i] = digits[count - 1 - i]
+        digits[count - 1 - i] = swap
     }
+
+    // 1. Flush the complete in-memory trail to the log file FIRST, while the
+    //    ring is still intact.
+    let trailFD = codaOpen(codaTrailPath, truncate: false)
+    codaWriteText(trailFD, "\n===== signal ")
+    codaWriteDigits(trailFD, digits, count)
     codaWriteText(trailFD, " =====\n")
-    codaBreadcrumbLength = 0
     codaWriteBuffer(trailFD)
     close(trailFD)
 
-    // 2. Address backtrace, clipped to the crash file. `backtrace` is reached
+    // 2. Address backtrace, prefixed with the trail. `backtrace` is reached
     //    through dlsym so this file needs no execinfo.h at compile time.
     typealias BacktraceFunction = @convention(c) (UnsafeMutablePointer<UnsafeMutableRawPointer?>?, Int32) -> Int32
     if let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "backtrace") {
@@ -120,14 +133,8 @@ private func codaSignalHandler(_ sig: Int32) {
             // The frames alone cannot tell "died while pushing" from "died
             // while rendering", so the trail travels with the trace.
             codaWriteText(crashFD, "--- breadcrumbs ---\n")
-            if codaBreadcrumbLength > 0 {
-                codaWriteBuffer(crashFD)
-                if codaBreadcrumbBuffer[codaBreadcrumbLength - 1] != 10 {
-                    codaWriteText(crashFD, "\n")
-                }
-            }
-            codaBreadcrumbLength = 0
-            codaWriteText(crashFD, "--- backtrace ---\n")
+            codaWriteBuffer(crashFD)
+            codaWriteText(crashFD, "\n--- backtrace ---\n")
         }
         if crashFD >= 0, depth > 0 {
             var info = Dl_info()
@@ -175,6 +182,26 @@ public enum CodaCrashReporter {
 
     public static var logURL: URL { documentsDirectory.appendingPathComponent("coda-log.txt") }
     public static var crashURL: URL { documentsDirectory.appendingPathComponent("coda-crash.txt") }
+    public static var stderrURL: URL { documentsDirectory.appendingPathComponent("coda-stderr.txt") }
+
+    /// Swift's `_assertionFailure` / `fatalError` prints its message to stderr
+    /// before trapping. On a device that output normally only reaches the
+    /// system log; dup2 it into Documents so the *text of the assertion* can be
+    /// pasted out together with the stack.
+    private static func redirectStderr() {
+        let path = stderrURL.path
+        path.withCString { cPath in
+            let fd = open(cPath, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+            guard fd >= 0 else { return }
+            _ = dup2(fd, STDERR_FILENO)
+            if fd != STDERR_FILENO { close(fd) }
+        }
+    }
+
+    private static func tail(_ url: URL, limit: Int) -> String {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
+        return String(text.suffix(limit))
+    }
 
     /// Call once, as early as possible (the app's `init`).
     public static func install() {
@@ -188,6 +215,7 @@ public enum CodaCrashReporter {
         codaBreadcrumbLength = 0
         buildPath(crashURL.path, into: &codaCrashPath)
         buildPath(logURL.path, into: &codaTrailPath)
+        redirectStderr()
 
         writeSessionHeader()
 
@@ -238,13 +266,29 @@ public enum CodaCrashReporter {
     /// shows exactly once per crash.
     private static func replayPreviousCrash() {
         let url = crashURL
-        guard let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty else { return }
+        guard let crash = try? String(contentsOf: url, encoding: .utf8), !crash.isEmpty else { return }
         try? FileManager.default.removeItem(at: documentsDirectory
             .appendingPathComponent("coda-crash-sent.txt"))
         try? FileManager.default.moveItem(at: url, to: documentsDirectory
             .appendingPathComponent("coda-crash-sent.txt"))
 
-        UIPasteboard.general.string = text
+        let bundle = Bundle.main
+        let version = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = bundle.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        let report = """
+        ===== Coda crash report =====
+        version \(version) (\(build))  os \(ProcessInfo.processInfo.operatingSystemVersionString)
+
+        --- crash trace (breadcrumbs + backtrace) ---
+        \(crash)
+
+        --- stderr (Swift fatal error message, if any) ---
+        \(tail(stderrURL, limit: 4000))
+
+        --- log tail ---
+        \(tail(logURL, limit: 4000))
+        """
+        UIPasteboard.general.string = report
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             guard let scene = UIApplication.shared.connectedScenes
                     .compactMap({ $0 as? UIWindowScene }).first,
