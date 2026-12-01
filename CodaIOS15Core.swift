@@ -652,71 +652,93 @@ private struct CodaLegacyNavigationStack: View {
 
     var body: some View {
         NavigationView {
-            CodaLegacyLevel(path: $path, index: 0, root: root)
+            CodaLegacyLevel(path: $path, root: root)
         }
         .navigationViewStyle(.stack)
     }
 }
 
+/// iOS 15 stand-in for a programmatic `NavigationStack`.
+///
+/// Build 1/2 emulated the stack with a chain of hidden
+/// `NavigationLink(isActive:)` links. On iOS 15 that is exactly the shape that
+/// aborts inside AttributeGraph while a destination body is being evaluated:
+/// either the navigation authority sees two path updates in one frame, or the
+/// UIKit hosting boundary the link creates drops an `@EnvironmentObject` and
+/// SwiftUI's "No ObservableObject of type X found" fatalError fires. Both show
+/// up as `_assertionFailure` under `AGGraphGetValue`.
+///
+/// There is no NavigationLink here at all: the whole stack lives in ONE SwiftUI
+/// view tree inside a single NavigationView. The topmost destination simply
+/// replaces the root while `path` is non-empty. That keeps every environment
+/// value/object intact (no hosting boundary), keeps `.navigationTitle` and
+/// `.toolbar` working, and removes the assertion-prone authority entirely.
+///
+/// Trade-offs versus iOS 16: no system push animation and no swipe-back (a
+/// leading toolbar button and `\.popDestination` cover going back); the root
+/// is rebuilt when returning to it, so its scroll position is not preserved.
 private struct CodaLegacyLevel: View {
     @Binding var path: [Destination]
-    let index: Int
     let root: AnyView
 
-    /// `path.count > index` means this level must push the next one.
-    private var isActive: Binding<Bool> {
-        Binding(
-            get: { index < path.count },
-            set: { newValue in
-                CodaCrashReporter.breadcrumb("level \(index) isActive=\(newValue) count=\(path.count)")
-                // Only a pop (false) has to be reflected into the path; a push
-                // is always initiated by us.
-                guard !newValue, index < path.count else { return }
-                // UIKit reports the pop while the navigation hierarchy is
-                // being updated. Trimming the path synchronously would make
-                // this level's own NavigationLink observe a second path change
-                // in the same frame — iOS 15 asserts on that and kills the
-                // app. Defer it by one runloop turn instead.
-                let binding = _path
-                DispatchQueue.main.async {
-                    guard binding.wrappedValue.count > index else { return }
-                    var current = binding.wrappedValue
-                    current.removeLast(current.count - index)
-                    binding.wrappedValue = current
-                }
+    var body: some View {
+        // `popDestination` is what the app's own iPad back button uses; on a
+        // ZStack-style stack `dismiss()` cannot pop, so wire it to the path.
+        // Only override while a page is pushed — when the stack is at its root
+        // the outer layout may have installed its own pop action (closing a
+        // sidebar, for instance), and passing nil here would erase it.
+        let pop: (() -> Void)? = path.isEmpty ? nil : { path.removeLast() }
+        return content
+            .environment(\.codaNavPath, $path)
+            .modifier(CodaPopDestinationInjection(pop: pop))
+            .onAppear {
+                CodaCrashReporter.breadcrumb("stack appear count=\(path.count)")
             }
-        )
     }
 
-    var body: some View {
-        levelContent
-            .environment(\.codaNavPath, $path)
-            .onAppear {
-                CodaCrashReporter.breadcrumb("level \(index) appeared count=\(path.count)")
+    /// Conditional environment injection: a plain `.environment(_, nil)` would
+    /// replace an inherited value with the default.
+    private struct CodaPopDestinationInjection: ViewModifier {
+        let pop: (() -> Void)?
+
+        @ViewBuilder
+        func body(content: Content) -> some View {
+            if let pop {
+                content.environment(\.popDestination, pop)
+            } else {
+                content
             }
-            .background(
-                NavigationLink(isActive: isActive) {
-                    AnyView(CodaLegacyLevel(path: $path, index: index + 1, root: root))
-                } label: {
-                    EmptyView()
-                }
-                .hidden()
-            )
+        }
     }
 
     @ViewBuilder
-    private var levelContent: some View {
-        if index == 0 {
+    private var content: some View {
+        if path.isEmpty {
             root
-        } else if path.indices.contains(index - 1) {
-            // Reuses the app's own destination rendering, including the
-            // iPad chrome and per-page environment it sets up.
-            Color.clear
-                .modifier(DestinationsModifier(fixed: path[index - 1]))
         } else {
-            // The path was trimmed under us; render nothing rather than
-            // indexing out of bounds.
-            Color.clear
+            // Body-level breadcrumb (not onAppear): the crash we are chasing
+            // happens *while a body is evaluated*, so appearance is too late.
+            let _ = CodaCrashReporter.breadcrumb(
+                "body destination \(String(describing: path[path.count - 1]))")
+            destinationPage
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        Button {
+                            CodaCrashReporter.breadcrumb("back tap count=\(path.count)")
+                            path.removeLast()
+                        } label: {
+                            Image(systemName: "chevron.left")
+                        }
+                        .accessibilityLabel("返回")
+                    }
+                }
+        }
+    }
+
+    @ViewBuilder
+    private var destinationPage: some View {
+        if let fixed = path.last {
+            Color.clear.modifier(DestinationsModifier(fixed: fixed))
         }
     }
 }
