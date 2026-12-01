@@ -50,13 +50,41 @@ CONFIG_EDITS = [
 
 # Literal token swaps. Order matters only for readability of the report.
 LITERAL_SWAPS = [
+    # --- iOS 15 AttributeGraph crash: DetailArtworkBackground ----------------
+    # Confirmed from the device's stderr:
+    #   AttributeGraph/Attribute.swift:474: Fatal error: attempting to create
+    #   attribute with no subgraph: CachedView<... ZStack<TupleView<(Color,
+    #   Optional<... Image, _AspectRatioLayout, _FrameLayout, _OpacityEffect>>,
+    #   LinearGradient)>, _FrameLayout>, _ClipEffect<Rectangle>>, Int>
+    # That is exactly artworkLayer() wrapped in .id(backgroundID) +
+    # .transition() inside a GeometryReader. iOS 15's AttributeGraph cannot
+    # create that CachedView attribute and aborts while the page body is being
+    # evaluated — which is why every build crashed at the same stack, right
+    # after "body daily", with no network load involved.
+    # Falling back to the plain color/gradient background on iOS 15 removes
+    # the whole structure; iOS 16+ keeps the artwork dissolve untouched.
+    ("""    private var usesArtworkBackground: Bool {
+        enabled && phoneLayout.isEnabled
+    }""",
+     """    private var usesArtworkBackground: Bool {
+        // iOS 15 AttributeGraph abort (Attribute.swift:474, "attempting to
+        // create attribute with no subgraph") when CachedView (.id + .transition)
+        // wraps artworkLayer's optional resizable Image. Use the plain color
+        // background there; iOS 16+ keeps the full artwork dissolve.
+        if #available(iOS 16.0, *) { return enabled && phoneLayout.isEnabled }
+        return false
+    }"""),
+
     # --- Diagnostics -----------------------------------------------------
     # Install the breadcrumb/crash recorder before anything else runs. The
     # resulting Documents/coda-log.txt and coda-crash.txt are reachable from
     # the Files app because the build also sets UIFileSharingEnabled.
+    # Include the following `var body` line in the match so a second pass no
+    # longer sees the old prefix (otherwise every rerun stacks another init()).
     ("""@main
 struct CodaIOSApp: App {
     @UIApplicationDelegateAdaptor(DownloadAppDelegate.self) private var downloadDelegate
+    var body: some Scene {
 """,
      """@main
 struct CodaIOSApp: App {
@@ -66,6 +94,7 @@ struct CodaIOSApp: App {
         CodaCrashReporter.install()
     }
 
+    var body: some Scene {
 """),
 
     # --- Diagnostics: daily recommendations page -------------------------
