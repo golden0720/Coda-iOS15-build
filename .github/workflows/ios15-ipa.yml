@@ -26,7 +26,10 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    # macos-26 is a small, heavily contended pool; a queued job there can be
+    # cancelled before a runner is ever assigned. Xcode 16 on macos-15 still
+    # builds for an iOS 15 deployment target, and the pool is much larger.
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - name: Checkout
