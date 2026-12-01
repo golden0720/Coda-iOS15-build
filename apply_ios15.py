@@ -71,11 +71,21 @@ struct CodaIOSApp: App {
     # --- Diagnostics: daily recommendations page -------------------------
     # Splits "crash while pushing", "crash while rendering" and "crash while
     # loading" apart; the trail lands in Documents/coda-log.txt.
-    ("""        .modifier(DetailArtworkBackground(artworkURL: tracks.first?.album.picUrl))""",
+    ("""    var body: some View {
+        let displayed = isLoading || errorMessage != nil ? [] : sort.tracks(tracks, matching: filter)""",
+     """    var body: some View {
+        let _ = CodaCrashReporter.breadcrumb("body daily")
+        let displayed = isLoading || errorMessage != nil ? [] : sort.tracks(tracks, matching: filter)"""),
+    # Include the following modifier line in the match so the replacement is
+    # idempotent: a plain "append after this line" rule matches again on a
+    # second run and stacks duplicate .onAppear blocks.
+    ("""        .modifier(DetailArtworkBackground(artworkURL: tracks.first?.album.picUrl))
+        .musicLibraryNavigationTitle(pageTitle,""",
      """        .modifier(DetailArtworkBackground(artworkURL: tracks.first?.album.picUrl))
         .onAppear {
             CodaCrashReporter.breadcrumb("daily appeared tracks=\\(tracks.count) loading=\\(isLoading)")
-        }"""),
+        }
+        .musicLibraryNavigationTitle(pageTitle,"""),
     ("""    private func load(force: Bool = true, afresh: Bool = false) async {
         let binding = MusicProviderContext.shared.authenticationKey""",
      """    private func load(force: Bool = true, afresh: Bool = false) async {
@@ -191,17 +201,17 @@ struct CodaIOSApp: App {
      """    @ViewBuilder
     func body(content: Content) -> some View {
         if let fixed {
+            // Body-level breadcrumb: the iOS 15 assertion fires *while a body
+            // is being evaluated*, so onAppear alone would never show up.
+            let _ = CodaCrashReporter.breadcrumb("body fixed \\(String(describing: fixed))")
             // Must mirror the navigationDestination registration below: the
             // emulated stack renders destinations through this branch, so
             // anything omitted here is missing at runtime for every pushed
             // page (identity, scroll-page registration, player clearance,
             // navigation bar background).
-            // The breadcrumb sits in .onAppear, not in the body: this body is
-            // re-evaluated on every scroll tick and would otherwise flush the
-            // in-memory crash trail before the interesting lines appear.
             sizedDestinationView(for: fixed)
                 .id(fixed)
-                .onAppear { CodaCrashReporter.breadcrumb("render \\(String(describing: fixed))") }
+                .onAppear { CodaCrashReporter.breadcrumb("render appeared \\(String(describing: fixed))") }
                 #if os(iOS)
                 .environment(\\.sceneScrollPage, .init(section: scrollPage?.section ?? .home,
                                                     path: [fixed]))
